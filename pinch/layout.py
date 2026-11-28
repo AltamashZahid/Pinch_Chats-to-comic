@@ -4,8 +4,15 @@ Bubble outlines are drawn as polygons around a superellipse (a rounded rectangle
 hugs the text better than an ellipse), with a radius modulation per bubble style:
 spikes for anger, a starburst for surprise, a shaky edge for fear, a sagging bottom
 for sadness.
+
+Replies. When a message quotes an earlier one, its panel points back at it: a small inset
+(1/4 of the width, 1/16 of the area) of the earlier panel when that message is in the comic,
+or else a faded quote bubble sliding in from beyond the frame edge, because the original
+was scrolled off the screenshot.
 """
+import difflib
 import math
+import re
 import textwrap
 from pathlib import Path
 
@@ -134,12 +141,78 @@ def two_beats(first: Image.Image, second: Image.Image, scale: int = 1) -> Image.
     return out
 
 
+INSET = PANEL // 4
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"[^a-z0-9 ]", "", text.lower()).strip()
+
+
+def same_message(quoted: str, text: str) -> bool:
+    """The quote OCR'd from a reply vs. the original message. Quoted text is faded and small,
+    so OCR differs by a letter or two; a long quote may also be cut off with an ellipsis."""
+    q, t = _norm(quoted), _norm(text)
+    if not q or not t:
+        return False
+    if len(q) >= 8 and (t.startswith(q) or q.startswith(t) and len(t) >= 8):
+        return True
+    return difflib.SequenceMatcher(None, q, t).ratio() >= 0.8
+
+
+def replied_panel(panels: list[RenderedPanel], i: int, quoted: str) -> int | None:
+    """Index of the latest earlier panel containing the quoted message."""
+    for j in range(i - 1, -1, -1):
+        if any(same_message(quoted, line.text) for line in panels[j].panel.lines):
+            return j
+    return None
+
+
+def draw_inset(art: Image.Image, source: Image.Image, side: str) -> None:
+    """The replied-to panel, small, in a bottom corner: on the side away from the speaker's
+    bubbles, so the quote sits where the eye ends up."""
+    m = 12
+    thumb = source.resize((INSET, INSET), Image.LANCZOS)
+    x = m if side == "left" else art.width - INSET - m
+    y = art.height - INSET - m
+    d = ImageDraw.Draw(art)
+    d.rectangle([x - 4, y - 4, x + INSET + 3, y + INSET + 3], fill="white", outline="black", width=3)
+    art.paste(thumb, (x, y))
+
+
+def draw_offscreen_quote(art: Image.Image, quoted: str, name: str, side: str) -> None:
+    """A faded bubble cut off by the frame edge on `side`: it comes from outside the panel,
+    like the original came from outside the screenshot."""
+    d = ImageDraw.Draw(art)
+    font = _font(17)
+    label = _font(14)
+    text = quoted if len(quoted) <= 70 else quoted[:67].rsplit(" ", 1)[0] + "..."
+    lines = _wrap(f"“{text}”", font, int(art.width * 0.5), d)[:3]
+    line_h = font.getbbox("Ag")[3] + 3
+    tw = max(d.textlength(l, font=font) for l in lines)
+    head = name if name and name.lower() != "you" else ""
+    h = line_h * len(lines) + 18 + (16 if head else 0)
+    w = int(tw) + 60
+    y1 = art.height - 14
+    y0 = y1 - h
+    x0, x1 = (-30, w - 30) if side == "left" else (art.width - w + 30, art.width + 30)
+    d.rounded_rectangle([x0, y0, x1, y1], radius=16, fill=(236, 236, 236), outline=(120, 120, 120), width=2)
+    tx = (x0 + 44) if side == "left" else (x0 + 16)
+    ty = y0 + 9
+    if head:
+        d.text((tx, ty), head, font=label, fill=(90, 90, 90))
+        ty += 16
+    for l in lines:
+        d.text((tx, ty), l, font=font, fill=(100, 100, 100))
+        ty += line_h
+
+
 def compose_page(panels: list[RenderedPanel], out_path: Path) -> Path:
     rows = math.ceil(len(panels) / COLUMNS)
     cols = min(COLUMNS, len(panels))
     W = cols * PANEL + (cols + 1) * GUTTER
     H = rows * PANEL + (rows + 1) * GUTTER
     page = Image.new("RGB", (W, H), "white")
+    done: list[Image.Image] = []  # finished panels, for reply insets
     for i, rp in enumerate(panels):
         ss = 2  # supersample for smooth bubble outlines
         art = Image.open(rp.image).convert("RGB").resize((PANEL * ss, PANEL * ss), Image.LANCZOS)
@@ -151,6 +224,18 @@ def compose_page(panels: list[RenderedPanel], out_path: Path) -> Path:
             side = "left" if rp.reveal_image is not None else "right" if line.speaker == "me" else "left"
             top = draw_bubble(art, line.text, line.bubble, side, top, scale=ss, emoji=line.emoji)
         art = art.resize((PANEL, PANEL), Image.LANCZOS)
+        clean = art.copy()
+        reply = next((l for l in rp.panel.lines if l.quoted), None)
+        if reply is not None:
+            # Opposite the speaker's bubbles; an off-screen original enters from its own side.
+            away = "left" if reply.speaker == "me" else "right"
+            j = replied_panel(panels, i, reply.quoted)
+            if j is not None:
+                draw_inset(art, done[j], away)
+            else:
+                origin = "right" if reply.reply_to.lower() == "you" else away
+                draw_offscreen_quote(art, reply.quoted, reply.reply_to, origin)
+        done.append(clean)
         r, c = divmod(i, COLUMNS)
         in_row = min(COLUMNS, len(panels) - r * COLUMNS)
         offset = (cols - in_row) * (PANEL + GUTTER) // 2  # centre a short last row

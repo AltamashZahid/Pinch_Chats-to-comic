@@ -144,5 +144,6 @@ def lines_from_messages(messages) -> list[Line]:
         text_emotion, conf = next(tones) if m.text else ("neutral", 0.0)
         t = combine(text_emotion, conf, m.emoji, has_text=bool(m.text))
         lines.append(Line(m.speaker, m.text, t.emotion, t.confidence, emoji=list(m.emoji),
-                          ironic=t.ironic, situation=t.situation))
+                          ironic=t.ironic, situation=t.situation,
+                          reply_to=getattr(m, "reply_to", ""), quoted=getattr(m, "quoted", "")))
     return lines

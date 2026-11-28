@@ -51,6 +51,8 @@ class Line:
     emoji: list[str] = field(default_factory=list)
     ironic: bool = False         # emoji and words disagree, e.g. "I failed physics 😂"
     situation: str = ""          # for ironic lines: the words' emotion (what's really going on)
+    reply_to: str = ""           # a reply's quoted sender, as the chat shows it ("You", "Rahul")
+    quoted: str = ""             # the message being replied to
 
     @property
     def shouting(self) -> bool:
@@ -219,7 +221,8 @@ def _user_prompt(groups: list[list[Line]], names: dict[str, str] | None = None,
         out.append(f"Panel {i} ({group[0].speaker} speaks, focus must be {group[0].speaker}):")
         for l in group:
             tag = f"IRONIC: acts {l.emotion}, really {l.situation}" if l.ironic else l.emotion
-            out.append(f'  {l.speaker} ({tag}): "{l.display}"')
+            reply = f' (replying to "{l.quoted}")' if l.quoted else ""
+            out.append(f'  {l.speaker} ({tag}): "{l.display}"{reply}')
     return "\n".join(out)
 
 

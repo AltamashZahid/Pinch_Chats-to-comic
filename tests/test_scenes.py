@@ -230,3 +230,9 @@ def test_explicit_feeling_beats_later_replies(monkeypatch):
     assert out[0] == ("joy", 0.54)            # statement + past-only model agree: joy wins
     assert out[2] == ("sadness", 0.95)        # already agreed
     assert out[3] == ("neutral", 0.7)         # "I'm glad you asked": the model disagrees, so no override
+
+
+def test_llm_is_told_what_a_reply_answers():
+    from pinch.scenes import _user_prompt
+    prompt = _user_prompt([[Line("me", "which one", quoted="the deadline is today")]])
+    assert '"which one" (replying to "the deadline is today")' in prompt
