@@ -36,6 +36,8 @@ class Message:
     text: str
     box: Box
     emoji: list[str] = field(default_factory=list)
+    reply_to: str = ""    # a reply's quoted sender ("faiz wellness", "You"), when shown
+    quoted: str = ""      # the quoted text, kept out of `text`
 
     def to_dict(self) -> dict:
         return asdict(self)

@@ -49,17 +49,29 @@ def _mixed_len(d, text, font, efont) -> float:
                for c, e in _runs(text))
 
 
-def render_chat(messages: list[tuple[str, str]], theme: str = "whatsapp_light",
-                width: int = 720, header: bool = True) -> np.ndarray:
+QUOTE_H = 96  # height of a reply's quote panel: name line + quoted line + padding
+
+
+def _mix(a, b, t):
+    return tuple(int(round(x + (y - x) * t)) for x, y in zip(a, b))
+
+
+def render_chat(messages: list[tuple], theme: str = "whatsapp_light",
+                width: int = 720, header: bool = True, quote_bar: bool = True) -> np.ndarray:
     """messages: [(side, text)] with side in {"left", "right"}. Returns a BGR array.
     Text may contain emoji (drawn in colour). Side "left-big"/"right-big" sends big emoji
-    on their own, with no bubble, the way chat apps show emoji-only messages."""
+    on their own, with no bubble, the way chat apps show emoji-only messages.
+    (side, text, (name, quoted)) is a reply: WhatsApp-style quote panel on top of the bubble
+    (slightly darker panel, coloured accent bar unless quote_bar=False, coloured name,
+    faded quoted text)."""
     bg, left_fill, right_fill, text_color = THEMES[theme]
     font = _font(30)
     efont = ImageFont.truetype(EMOJI_FONT, 30)
     big = ImageFont.truetype(EMOJI_FONT, 64)
     pad, margin, gap = 22, 24, 18
-    height = 140 + sum((100 if s.endswith("big") else 30 + 2 * pad) + gap for s, _ in messages) + 100
+    height = 140 + sum((100 if m[0].endswith("big") else 30 + 2 * pad + (QUOTE_H if len(m) > 2 else 0)) + gap
+                       for m in messages) + 100
+    small = _font(26)
     img = Image.new("RGB", (width, height), bg)
     d = ImageDraw.Draw(img)
 
@@ -71,7 +83,8 @@ def render_chat(messages: list[tuple[str, str]], theme: str = "whatsapp_light",
     d.text((width // 2 - 30, y), "Today", font=_font(22), fill=(120, 120, 120))
     y += 50
 
-    for side, text in messages:
+    for side, text, *rest in messages:
+        quote = rest[0] if rest else None
         if side.endswith("big"):
             w = d.textlength(text, font=big, embedded_color=True)
             x = margin + 10 if side.startswith("left") else width - margin - 10 - w
@@ -79,12 +92,22 @@ def render_chat(messages: list[tuple[str, str]], theme: str = "whatsapp_light",
             y += 100 + gap
             continue
         tw = _mixed_len(d, text, font, efont)
-        bw, bh = int(tw) + 2 * pad, 30 + 2 * pad
+        qh = QUOTE_H if quote else 0
+        if quote:
+            tw = max(tw, d.textlength(quote[0], font=small), d.textlength(quote[1], font=small) + 20)
+        bw, bh = int(tw) + 2 * pad, 30 + 2 * pad + qh
         x = margin if side == "left" else width - margin - bw
         fill = left_fill if side == "left" else right_fill
         d.rounded_rectangle([x, y, x + bw, y + bh], radius=16, fill=fill)
         color = (255, 255, 255) if theme == "imessage" and side == "right" else text_color
-        _draw_mixed(d, (x + pad, y + pad - 2), text, font, efont, color)
+        if quote:
+            panel = _mix(fill, (0, 0, 0), 0.06)
+            d.rounded_rectangle([x + 8, y + 8, x + bw - 8, y + qh], radius=10, fill=panel)
+            if quote_bar:
+                d.rectangle([x + 8, y + 8, x + 14, y + qh], fill=(124, 77, 255))
+            d.text((x + 26, y + 16), quote[0], font=small, fill=(124, 77, 255))
+            d.text((x + 26, y + 52), quote[1], font=small, fill=_mix(color, panel, 0.5))
+        _draw_mixed(d, (x + pad, y + qh + pad - 2), text, font, efont, color)
         y += bh + gap
 
     return np.array(img)[:, :, ::-1].copy()

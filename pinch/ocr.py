@@ -2,13 +2,14 @@
 import os
 import re
 import shutil
+from dataclasses import dataclass
 
 import cv2
 import numpy as np
 import pytesseract
 
 from . import emoji as E
-from .bubbles import background_color, detect_bubbles
+from .bubbles import _dominant_color, background_color, detect_bubbles
 from .models import Box, Bubble, Message
 
 SPEAKER_BY_SIDE = {"left": "them", "right": "me"}
@@ -91,19 +92,155 @@ def bubble_emoji(crop: np.ndarray, fill) -> tuple[np.ndarray, list[str]]:
     return clean, found
 
 
-def read_bubble(img: np.ndarray, bubble: Bubble) -> tuple[str, float, list[str]]:
-    """OCR one bubble. Returns (text, mean word confidence 0-100, emoji)."""
+@dataclass
+class OcrLine:
+    words: list[str]
+    confs: list[float]
+    top: int              # in bubble coordinates
+    bottom: int
+    contrast: float       # how far the strongest ink is from the line's own background
+
+    @property
+    def text(self) -> str:
+        return " ".join(self.words)
+
+
+@dataclass
+class Quote:
+    name: str
+    text: str
+
+
+def _ocr_lines(crop: np.ndarray, inset: int) -> list[OcrLine]:
+    """Tesseract words grouped into lines, each with its position and ink contrast."""
+    data = pytesseract.image_to_data(preprocess(crop), config="--psm 6",
+                                     output_type=pytesseract.Output.DICT)
+    groups: dict[tuple, list[int]] = {}
+    for i, w in enumerate(data["text"]):
+        if w.strip() and float(data["conf"][i]) >= 0:
+            groups.setdefault((data["block_num"][i], data["par_num"][i], data["line_num"][i]), []).append(i)
+    lines = []
+    for idx in groups.values():
+        # preprocess() upscaled 2x and added a 10 px border
+        x0 = max(0, (min(data["left"][i] for i in idx) - 10) // 2)
+        y0 = max(0, (min(data["top"][i] for i in idx) - 10) // 2)
+        x1 = (max(data["left"][i] + data["width"][i] for i in idx) - 10) // 2 + 1
+        y1 = (max(data["top"][i] + data["height"][i] for i in idx) - 10) // 2 + 1
+        region = crop[y0:y1, x0:x1].reshape(-1, 3).astype(np.int16)
+        contrast = 0.0
+        if len(region):
+            bg = _dominant_color(region)[0]
+            contrast = float(np.percentile(np.abs(region - bg).max(axis=1), 97))
+        lines.append(OcrLine([data["text"][i] for i in idx], [float(data["conf"][i]) for i in idx],
+                             y0 + inset, y1 + inset, contrast))
+    lines.sort(key=lambda ln: ln.top)
+    return lines
+
+
+def _quote_bar(bubble_img: np.ndarray, fill, line_h: float) -> tuple[int, int] | None:
+    """Rows spanned by a reply's accent bar, if any.
+
+    WhatsApp (and Telegram, Signal) draw a quoted message as a panel with a thin coloured bar
+    down its left side. A column of the bar is one unbroken run of non-fill pixels taller than
+    two text lines; letters are never that tall. Measured: 6 px wide, 90 px tall, beside 25 px
+    lines on a 590 px wide screenshot."""
+    h, w = bubble_img.shape[:2]
+    far = np.abs(bubble_img.astype(np.int16) - np.asarray(fill, np.int16)).max(axis=2) > 35
+    best = None
+    for x in range(min(w, max(12, w // 6))):
+        col = np.concatenate([[False], far[:, x], [False]])
+        edges = np.flatnonzero(np.diff(col.astype(np.int8)))
+        for r0, r1 in zip(edges[::2], edges[1::2]):
+            if r0 >= 3 and r1 <= h - 3 and r1 - r0 >= 2.2 * line_h:  # not the bubble outline
+                if best is None or r1 - r0 > best[1] - best[0]:
+                    best = (int(r0), int(r1))
+    return best
+
+
+def _read_by_colour(strip: np.ndarray) -> str:
+    """OCR a strip whose text differs from its background by hue more than by brightness: a
+    reply's coloured sender name (purple on dark green or on blue keeps nearly the same
+    luminance, so Otsu on grayscale erases it). Ink = pixels far from the strip's dominant
+    colour; the accent bar (a column that is all ink) is blanked out."""
+    if strip.size == 0:
+        return ""
+    bg = _dominant_color(strip.reshape(-1, 3))[0]
+    ink = np.abs(strip.astype(np.int16) - bg.astype(np.int16)).max(axis=2) > 40
+    ink[:, ink.mean(axis=0) > 0.8] = False
+    binary = np.where(ink, 0, 255).astype(np.uint8)
+    binary = cv2.resize(binary, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+    binary = cv2.copyMakeBorder(binary, 10, 10, 10, 10, cv2.BORDER_CONSTANT, value=255)
+    data = pytesseract.image_to_data(binary, config="--psm 7", output_type=pytesseract.Output.DICT)
+    words = [w for w, c in zip(data["text"], data["conf"]) if w.strip() and float(c) >= MIN_CONFIDENCE]
+    return " ".join(words)
+
+
+QUOTE_FADE = 0.75  # quoted text measured 0.63x the contrast of message text
+
+
+def _is_time(text: str) -> bool:
+    """A timestamp line ("1:05 am", garbled "4.95 am yw"): faded, but not a quote."""
+    return clean_text("x " + text) == "x"
+
+
+def _is_name(text: str) -> bool:
+    return len(text) <= 30 and len(text.split()) <= 4 and not re.search(r"\d", text)
+
+
+def split_quote(lines: list[OcrLine], bar: tuple[int, int] | None) -> tuple[list[OcrLine], Quote | None]:
+    """Separate a reply's quote (sender name + quoted text) from the message itself.
+
+    The quote always sits at the top of the bubble. Evidence, strongest first:
+    1. lines beside the accent bar;
+    2. otherwise, leading lines drawn in faded ink (quoted text is grey, the message is not),
+       optionally after one short name line. Timestamps are faded too, but they end a bubble.
+    Matching against earlier messages is not used: a message may repeat earlier text, and
+    the quoted original is often scrolled off the screenshot."""
+    if bar:
+        r0, r1 = bar
+        quoted = [ln for ln in lines if r0 - 4 <= (ln.top + ln.bottom) / 2 <= r1 + 4]
+        body = [ln for ln in lines if (ln.top + ln.bottom) / 2 > r1 + 4]
+    else:
+        strong = max((ln.contrast for ln in lines), default=0.0)
+        faded = [ln.contrast < QUOTE_FADE * strong and not _is_time(ln.text) for ln in lines]
+        start = 1 if len(lines) > 2 and not faded[0] and _is_name(lines[0].text) and faded[1] else 0
+        end = start
+        while end < len(lines) and faded[end]:
+            end += 1
+        if end == start:
+            return lines, None
+        quoted, body = lines[:end], lines[end:]
+    if not quoted or not body:
+        return lines, None  # all of it is the message
+    if len(quoted) == 1:
+        return body, Quote("", clean_text(quoted[0].text))
+    return body, Quote(clean_text(quoted[0].text), clean_text(" ".join(ln.text for ln in quoted[1:])))
+
+
+def read_bubble(img: np.ndarray, bubble: Bubble) -> tuple[str, float, list[str], Quote | None]:
+    """OCR one bubble. Returns (text, mean word confidence 0-100, emoji, quote of a reply)."""
     b = bubble.box
     inset = max(2, min(b.w, b.h) // 12)  # skip the rounded corners / outline
     crop = img[b.y + inset:b.bottom - inset, b.x + inset:b.right - inset]
     crop, emojis = bubble_emoji(crop, bubble.fill) if emoji_enabled() else (crop, [])
-    data = pytesseract.image_to_data(preprocess(crop), config="--psm 6",
-                                     output_type=pytesseract.Output.DICT)
-    words = [(w, float(c)) for w, c in zip(data["text"], data["conf"]) if w.strip() and float(c) >= 0]
-    if not words:
-        return "", 0.0, emojis
-    text = clean_text(" ".join(w for w, _ in words))
-    return text, sum(c for _, c in words) / len(words), emojis
+    lines = _ocr_lines(crop, inset)
+    if not lines:
+        return "", 0.0, emojis, None
+    line_h = float(np.median([ln.bottom - ln.top for ln in lines]))
+    whole = img[b.y:b.bottom, b.x:b.right]
+    bar = None if bubble.fill_map is not None else _quote_bar(whole, bubble.fill, line_h)
+    if bar:
+        beside = [ln for ln in lines if bar[0] - 4 <= (ln.top + ln.bottom) / 2 <= bar[1] + 4]
+        first = beside[0].top if beside else bar[1]
+        if first - bar[0] >= 0.8 * line_h:  # the name line was lost in binarisation
+            name = _read_by_colour(whole[bar[0]:first])
+            if name:
+                lines.insert(lines.index(beside[0]) if beside else len(lines),
+                             OcrLine([name], [100.0], bar[0], first, 0.0))
+    lines, quote = split_quote(lines, bar)
+    confs = [c for ln in lines for c in ln.confs]
+    text = clean_text(" ".join(ln.text for ln in lines))
+    return text, sum(confs) / len(confs), emojis, quote
 
 
 # Standalone emoji have no bubble vouching for them, and a false one invents a message.
@@ -154,7 +291,7 @@ def extract_dialogue(img: np.ndarray) -> list[Message]:
     messages = []
     bubbles = detect_bubbles(img)
     for bubble in bubbles:
-        text, conf, emojis = read_bubble(img, bubble)
+        text, conf, emojis, quote = read_bubble(img, bubble)
         if conf < MIN_CONFIDENCE:  # kaomoji and leftovers OCR as low-confidence junk
             text = ""
         parts = split_merged(text) if text else [""]
@@ -162,20 +299,13 @@ def extract_dialogue(img: np.ndarray) -> list[Message]:
         for k, part in enumerate(parts):  # a merged pair becomes two messages, stacked
             box = Box(b.x, b.y + b.h * k // len(parts), b.w, b.h // len(parts))
             if part or emojis:
-                messages.append(Message(SPEAKER_BY_SIDE[bubble.side], part, box, emojis if k == len(parts) - 1 else []))
+                m = Message(SPEAKER_BY_SIDE[bubble.side], part, box, emojis if k == len(parts) - 1 else [])
+                if quote and k == 0:
+                    m.reply_to, m.quoted = quote.name, quote.text
+                messages.append(m)
     if emoji_enabled():
         messages += loose_emoji(img, bubbles)
     messages.sort(key=lambda m: (m.box.y, m.box.x))
-    return drop_quotes(messages)
-
-
-def drop_quotes(messages: list[Message]) -> list[Message]:
-    """A reply that quotes an earlier message shows the quote inside its bubble ("faiz wellness
-    Jab hum bags ... Kab denge"). Keep only what follows the quoted text."""
-    for i, m in enumerate(messages):
-        for prev in messages[:i]:
-            if len(prev.text) >= 12 and prev.text in m.text and m.text != prev.text:
-                m.text = m.text.split(prev.text, 1)[1].strip()
     return messages
 
 
