@@ -3,6 +3,10 @@
 Turn chat screenshots into comic panels: who said what, how they felt, drawn as a comic with the
 real words lettered into speech bubbles.
 
+<p align="center"><img src="eval/library_comic.png" alt="A six-panel comic made by Pinch from a chat about failing a physics exam" width="540"></p>
+
+**Tech stack:** Python · OpenCV · Tesseract OCR · RoBERTa (tone) · Groq LLM · Hugging Face diffusion · CLIP · PersistKV (C++)
+
 ```
 screenshot -> bubbles (OpenCV) -> text (Tesseract) -> tone per message (RoBERTa ERC)
            -> cast + scenes (LLM on Groq, JSON) -> panels (Hugging Face diffusion / panel library)
