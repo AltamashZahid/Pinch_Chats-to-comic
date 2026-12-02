@@ -97,7 +97,7 @@ python -m venv .venv
 .venv\Scripts\python -m pinch path\to\screenshot.png            # script as JSON
 .venv\Scripts\python -m pinch path\to\screenshot.png --images   # comic in outputs/
 .venv\Scripts\python -m uvicorn pinch.server:app --port 8000     # web app at localhost:8000
-.venv\Scripts\python -m pytest                                   # 135 tests
+.venv\Scripts\python -m pytest                                   # 140 tests
 ```
 
 Real screenshots for regression tests go in `samples/` with a `samples/expected.json`
